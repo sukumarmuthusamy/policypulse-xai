@@ -1,0 +1,164 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: pytest (Python 3.13)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Tests use fakes and mocks; make sure nothing reaches a real provider.
+      GEMINI_API_KEY: ""
+      OPENAI_API_KEY: ""
+      DEMO_PASSWORD: ""
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13" # matches backend.Dockerfile
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install pinned dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pip check
+
+      - name: Import the application
+        run: python -c "import app.main, scripts.build_index, frontend.streamlit_app"
+
+      - name: Run tests
+        run: python -m pytest -ra
+
+  containers:
+    name: Container build and smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      # No provider credentials: the backend starts without an index and no LLM is called.
+      GEMINI_API_KEY: ""
+      OPENAI_API_KEY: ""
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare local configuration
+        run: |
+          cp .env.example .env
+          # Throwaway password for this run only.
+          password="$(openssl rand -hex 16)"
+          echo "::add-mask::$password"
+          echo "DEMO_PASSWORD=$password" >> "$GITHUB_ENV"
+
+      - name: Validate Compose configuration
+        run: |
+          docker compose config --quiet
+          docker compose config --format json | python3 -c '
+          import json, sys
+          services = json.load(sys.stdin)["services"]
+          for name in ("backend", "frontend"):
+              ports = services[name]["ports"]
+              print(name, ports)
+              assert all(p.get("host_ip") == "127.0.0.1" for p in ports), f"{name} is not loopback-only"
+          '
+
+      - name: Build images
+        run: docker compose build
+
+      - name: Start services
+        run: docker compose up -d
+
+      - name: Wait for health checks
+        run: |
+          for url in http://127.0.0.1:8000/health http://127.0.0.1:8501/_stcore/health; do
+            for attempt in $(seq 1 60); do
+              if curl -fsS --max-time 2 "$url"; then echo " <- $url"; break; fi
+              if [ "$attempt" = 60 ]; then echo "timed out waiting for $url"; exit 1; fi
+              sleep 2
+            done
+          done
+
+      - name: Check backend responses without an index
+        run: |
+          curl -fsS http://127.0.0.1:8000/metadata | python3 -c '
+          import json, sys
+          body = json.load(sys.stdin)
+          print(body)
+          assert body["index_ready"] is False
+          '
+          status="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8000/agent \
+            -H 'Content-Type: application/json' -d '{"query":"smoke test"}')"
+          echo "/agent -> $status"
+          test "$status" = 503
+
+      - name: Check ports are not reachable from the network
+        run: |
+          docker port policypulse-backend
+          docker port policypulse-frontend
+          host_ip="$(hostname -I | awk '{print $1}')"
+          echo "runner address: $host_ip"
+          for port in 8000 8501; do
+            if curl -sS --max-time 3 "http://$host_ip:$port/" -o /dev/null; then
+              echo "port $port answered on $host_ip"; exit 1
+            fi
+            echo "port $port refused on $host_ip (expected)"
+          done
+
+      - name: Check frontend reaches backend over the Compose network
+        run: |
+          docker compose exec -T frontend python -c '
+          import httpx
+          response = httpx.get("http://backend:8000/health", timeout=5)
+          response.raise_for_status()
+          print(response.json())
+          assert response.json() == {"status": "ok"}
+          '
+
+      - name: Check the frontend gate inside the image
+        run: |
+          address="$(docker inspect policypulse-frontend --format '{{json .Config.Cmd}}' \
+            | python3 -c 'import json, sys; print(next(a.split("=", 1)[1] for a in json.load(sys.stdin) if a.startswith("--server.address=")))')"
+          echo "image Streamlit listen address: $address"
+          script=.github/container-smoke/frontend_gate_check.py
+
+          echo "--- configured password: form offered, unlocks, backend reachable"
+          docker compose exec -T -e EXPECT=password_form -e SERVER_ADDRESS="$address" \
+            frontend python - < "$script"
+
+          echo "--- no password: fails closed"
+          docker compose run --rm --no-deps -T -e DEMO_PASSWORD= \
+            -e EXPECT="error:DEMO_PASSWORD is not set" -e SERVER_ADDRESS="$address" \
+            frontend python - < "$script"
+
+          echo "--- opt-out in the container: refused (not loopback)"
+          docker compose run --rm --no-deps -T -e DEMO_PASSWORD= -e DEMO_AUTH_DISABLED=true \
+            -e "EXPECT=error:only allowed when Streamlit listens" -e SERVER_ADDRESS="$address" \
+            frontend python - < "$script"
+
+      - name: Show container logs
+        if: always()
+        run: docker compose logs --no-color --tail=200
+
+      - name: Stop services
+        if: always()
+        run: docker compose down --volumes --remove-orphans

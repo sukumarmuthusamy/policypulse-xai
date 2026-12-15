@@ -37,8 +37,10 @@ class ChatMessage(BaseModel):
     name: str | None = None
     # Raw SDK Content object from Gemini response (preserves thought_signature automatically)
     gemini_raw_content: Any = None
-    
-    model_config = {"arbitrary_types_allowed": True}
+
+    # Reject unknown fields so a renamed or misspelled field fails loudly instead of
+    # being silently dropped (a stale `gemini_model_parts` kwarg went unnoticed this way).
+    model_config = {"arbitrary_types_allowed": True, "extra": "forbid"}
 
 
 class ToolDefinition(BaseModel):

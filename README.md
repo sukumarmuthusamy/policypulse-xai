@@ -83,7 +83,7 @@ The production deployment uses Google Cloud Run with GCS-backed persistent stora
 | PDF Parsing | pypdf |
 | LLM & Embeddings | google-genai (Gemini), openai |
 | Configuration | pydantic-settings, python-dotenv |
-| Testing | pytest (30 tests) |
+| Testing | pytest (59 tests), GitHub Actions CI |
 | Containers | Docker, Docker Compose |
 
 ---
@@ -123,7 +123,7 @@ GEMINI_API_KEY=your_gemini_api_key_here
 
 > **OpenAI users:** Set `MODEL_PROVIDER=openai`, `MODEL_NAME=gpt-4o-mini`, and `OPENAI_API_KEY`.
 >
-> **Demo protection:** Set `DEMO_PASSWORD` in `.env` to secure public demos. If omitted, the frontend uses `suku-pulse` as the fallback password.
+> **Demo protection:** Set `DEMO_PASSWORD` in `.env`; Docker Compose requires it. There is no default password: if it is unset or blank, the frontend shows a configuration error and refuses access. `DEMO_AUTH_DISABLED=true` turns the gate off only for a Streamlit server you run yourself on `127.0.0.1` (see [Local Development](#local-development)); it is refused in Docker Compose and on Cloud Run. See [Demo access security boundary](#demo-access-security-boundary).
 
 ### 3. Add policy documents
 
@@ -169,6 +169,8 @@ docker compose up --build
 | **Health check** | [http://localhost:8000/health](http://localhost:8000/health) | Liveness probe |
 | **Metadata** | [http://localhost:8000/metadata](http://localhost:8000/metadata) | Provider, index stats, latency rollups |
 
+Both ports are published on `127.0.0.1` only, so they are reachable from this machine but not from the rest of the network. The API has no application-level auth, so keep it that way. To show the UI to other machines, start Compose with `FRONTEND_BIND_ADDRESS=0.0.0.0` and a strong `DEMO_PASSWORD`; the API stays on loopback.
+
 ### 7. Stop the application
 
 ```bash
@@ -186,7 +188,7 @@ Persistent data (`data/policies/`, `storage/`) survives container restarts via v
 | `/health` | `GET` | Returns `{"status": "ok"}` |
 | `/metadata` | `GET` | Provider info, index status, chunk/vector counts, rolling latency |
 | `/agent` | `POST` | `{"query": "..."}` → answer with full execution trace |
-| `/upload` | `POST` | Multipart PDF upload (max 10MB) → rebuild index → hot-reload; oversized files return HTTP 413 |
+| `/upload` | `POST` | Multipart PDF upload (max 10MB) → rebuild index → hot-reload. The file must be a readable, unencrypted PDF with extractable text (400 otherwise); oversized files return 413; the name is reduced to letters, digits, `.`, `-`, `_` and spaces; a different file with an existing name returns 409 instead of replacing it. If the rebuild fails, the new file is removed and the previous index stays loaded |
 
 **Example agent request:**
 
@@ -247,7 +249,7 @@ python -m venv .venv
 source .venv/bin/activate          # Linux/macOS
 # .\.venv\Scripts\Activate.ps1     # Windows PowerShell
 
-pip install -r requirements.txt
+pip install -r requirements-dev.txt   # pinned runtime + test dependencies
 cp .env.example .env               # configure API keys
 
 # Build index
@@ -256,14 +258,31 @@ python scripts/build_index.py
 # Terminal 1 — Backend
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
-# Terminal 2 — Frontend
-BACKEND_URL=http://127.0.0.1:8000 streamlit run frontend/streamlit_app.py
+# Terminal 2 — Frontend (reads its settings from the shell, not from .env)
+# The opt-out works only with --server.address 127.0.0.1. Use DEMO_PASSWORD=<your password>
+# instead to test the gate locally.
+DEMO_AUTH_DISABLED=true BACKEND_URL=http://127.0.0.1:8000 \
+  streamlit run frontend/streamlit_app.py --server.address 127.0.0.1
 ```
 
 ### Run tests
 
 ```bash
 pytest tests/ -v
+```
+
+The same suite runs in GitHub Actions on every push and pull request (`.github/workflows/ci.yml`). Tests use fakes and mocks, so no API keys or network access are needed.
+
+A second CI job builds both Docker images with Compose and smoke-tests them: health checks, the backend's responses without an index, that ports 8000 and 8501 are not reachable from the runner's network address, that the frontend reaches the backend over the Compose network, and that the password gate behaves correctly inside the frontend image (`.github/container-smoke/frontend_gate_check.py`). It uses a throwaway password and no provider keys, and it publishes no images.
+
+### Dependencies
+
+`requirements.in` lists direct dependencies; `requirements.txt` is the pinned lock used by `backend.Dockerfile` and CI. `requirements-dev.txt` adds pytest on top of the same pins. `requirements-frontend.txt` is the frontend image's lock: only Streamlit, httpx and google-auth with their dependencies, constrained to the same versions as `requirements.txt`. After editing an `.in` file, regenerate the locks:
+
+```bash
+uv pip compile requirements.in --universal --python-version 3.13 -o requirements.txt
+uv pip compile requirements-dev.in --universal --python-version 3.13 -o requirements-dev.txt
+uv pip compile requirements-frontend.in --universal --python-version 3.13 -o requirements-frontend.txt
 ```
 
 ### Verification scripts
@@ -285,13 +304,27 @@ python scripts/verify_agent.py     # End-to-end agent smoke test
 | `OPENAI_API_KEY` | — | Required when `MODEL_PROVIDER=openai` |
 | `DEPLOYMENT_TARGET` | `local` | Deployment context: `local`, `docker`, `cloud-run` |
 | `BACKEND_URL` | `http://127.0.0.1:8000` | Frontend → backend URL |
-| `DEMO_PASSWORD` | `suku-pulse` (fallback) | Streamlit demo gateway password; override in `.env` for production/demo deployments |
+| `DEMO_PASSWORD` | — (required) | Streamlit demo gateway password. No fallback: the UI refuses access while unset or blank |
+| `DEMO_AUTH_DISABLED` | — | Local development only: `true` runs the UI without the password gate when Streamlit listens on a loopback address. Refused otherwise, including in Docker Compose and on Cloud Run |
+| `FRONTEND_BIND_ADDRESS` | `127.0.0.1` | Docker Compose only: host address the UI port is published on |
 | `POLICIES_DIR` | `data/policies` | Source PDF directory |
 | `FAISS_INDEX_PATH` | `storage/faiss.index` | Dense index path |
 | `BM25_INDEX_PATH` | `storage/bm25.pkl` | Sparse index path |
 | `CHUNKS_PATH` | `storage/chunks.json` | Chunk metadata path |
 | `LOG_PATH` | `structured_logs.jsonl` | JSONL trace log path |
 | `MAX_TOOL_ITERATIONS` | `5` | Agent tool-calling loop cap |
+
+### Demo access security boundary
+
+The Streamlit password gate exists to stop strangers from spending LLM tokens on a public demo. It is not user authentication.
+
+- **Fails closed:** with `DEMO_PASSWORD` unset or blank, no password form is offered and the chat stays hidden. There is no built-in password.
+- **Published password refused:** earlier versions of this repository shipped a default password in the code and README. That default is gone, and a `DEMO_PASSWORD` explicitly set to the same value is refused as well, because it is public. If any deployment ever used it, or a password was shared, rotate it.
+- **Local opt-out:** `DEMO_AUTH_DISABLED=true` runs the UI without a gate, but only when Streamlit listens on a loopback address (`--server.address 127.0.0.1`). Streamlit's default listens on every interface, and so does the container, so the opt-out is refused there. It is also refused when the frontend detects Cloud Run (`K_SERVICE` or `DEPLOYMENT_TARGET=cloud-run`). The check looks at Streamlit's own listen address; it can't see a reverse proxy or port forward that you put in front of a loopback server.
+- **Sessions:** the configuration is checked on every page run. A browser session unlocked with one password locks again if `DEMO_PASSWORD` changes or becomes invalid while the server is running.
+- **Comparison:** passwords are compared in constant time; surrounding whitespace in the configured value (for example a trailing newline from Secret Manager) is ignored.
+- **Not covered:** there is no rate limit on password attempts and no per-user identity.
+- **Backend:** the FastAPI service has no application-level auth. On Cloud Run it relies on internal-only ingress and IAM invoker bindings. In Docker Compose it is published on `127.0.0.1:8000` only, and the frontend reaches it over the Compose network; anything that can run code on the host, or reach that network, can still call it.
 
 ---
 

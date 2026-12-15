@@ -7,7 +7,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN pip install --no-cache-dir streamlit httpx google-auth
+# Pinned lock with only the frontend's dependencies (see requirements-frontend.in).
+COPY requirements-frontend.txt .
+RUN pip install --no-cache-dir -r requirements-frontend.txt
 
 COPY frontend ./frontend
 

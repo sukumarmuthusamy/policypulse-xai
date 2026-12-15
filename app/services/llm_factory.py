@@ -17,6 +17,10 @@ from app.agents.tools import get_gemini_tool_declarations, get_openai_tool_schem
 from app.config import Settings, get_settings
 
 
+class GeminiReplayError(ValueError):
+    """An assistant tool-call turn cannot be replayed to Gemini faithfully."""
+
+
 class GeminiLLMClient:
     """Gemini chat client with normalized tool-call handling."""
 
@@ -85,6 +89,18 @@ class GeminiLLMClient:
                     contents.append(message.gemini_raw_content)
                     index += 1
                     continue
+
+                if message.tool_calls:
+                    # Gemini's function_call parts carry an opaque, model-issued
+                    # thought_signature that cannot be rebuilt from UnifiedToolCall.
+                    # Dropping the turn would send function responses with no matching
+                    # call, so refuse instead of sending a corrupted history.
+                    names = ", ".join(call.name for call in message.tool_calls)
+                    raise GeminiReplayError(
+                        "Cannot replay an assistant tool-call turn to Gemini without its "
+                        f"original response content (tool calls: {names}). Keep "
+                        "gemini_raw_content from the Gemini response that produced them."
+                    )
 
                 # Fallback for text-only responses (no tool calls)
                 if message.content:

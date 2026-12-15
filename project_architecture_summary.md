@@ -69,11 +69,13 @@ policypulse/
 │   ├── faiss.index
 │   ├── bm25.pkl
 │   └── chunks.json
-├── tests/                         # 30 pytest unit/integration tests
+├── tests/                         # 59 pytest unit/integration tests
 ├── backend.Dockerfile
 ├── frontend.Dockerfile
 ├── docker-compose.yml
-├── requirements.txt
+├── requirements.in / requirements.txt          # direct deps / pinned lock
+├── requirements-dev.in / requirements-dev.txt  # + pytest (CI)
+├── requirements-frontend.in / .txt             # frontend image lock (subset, same pins)
 ├── pytest.ini
 ├── .env.example
 └── .dockerignore
@@ -90,7 +92,7 @@ policypulse/
 **Deliverables:**
 | File | Role |
 |------|------|
-| `requirements.txt` | Lean Python dependency set |
+| `requirements.txt` | Pinned lock compiled from `requirements.in` (uv); used by backend image and CI |
 | `.env.example` | Environment variable template |
 | `.gitignore` | Excludes venv, secrets, index artifacts |
 | `pytest.ini` | `pythonpath = .` for reliable test imports |
@@ -237,8 +239,8 @@ policypulse/
 | File | Role |
 |------|------|
 | `backend.Dockerfile` | `python:3.13-slim`, full `requirements.txt`, `PYTHONPATH=/app`, uvicorn on **8000** |
-| `frontend.Dockerfile` | `python:3.13-slim`, minimal deps (`streamlit`, `httpx`), port **8501** |
-| `docker-compose.yml` | Backend + frontend, `depends_on`, env wiring, volumes |
+| `frontend.Dockerfile` | `python:3.13-slim`, pinned `requirements-frontend.txt` (`streamlit`, `httpx`, `google-auth[requests]`, constrained to the backend lock), port **8501** |
+| `docker-compose.yml` | Backend + frontend, `depends_on`, env wiring, volumes; host ports published on `127.0.0.1` (backend always, frontend unless `FRONTEND_BIND_ADDRESS` is set) |
 | `.dockerignore` | Excludes `.venv`, `.env`, tests, caches (secrets not baked into images) |
 
 **Compose volumes (backend):**
@@ -270,7 +272,7 @@ streamlit run frontend/streamlit_app.py --server.port=8501 --server.address=0.0.
 
 | Deliverable | Implementation |
 |-------------|----------------|
-| **Password gateway** | `frontend/streamlit_app.py` — `DEMO_PASSWORD` env var (default `suku-pulse`); blocks sidebar/chat until authenticated |
+| **Password gateway** | `frontend/streamlit_app.py` — `DEMO_PASSWORD` env var (required, no default; fails closed when unset; the formerly published default is refused; `DEMO_AUTH_DISABLED=true` honoured only when Streamlit listens on loopback and never on Cloud Run); configuration re-checked on every run; blocks sidebar/chat until authenticated |
 | **Backend upload guardrail** | `app/main.py` — `MAX_UPLOAD_SIZE_BYTES = 10MB`; returns HTTP 413 when exceeded |
 | **Streamlit upload guardrail** | `frontend/.streamlit/config.toml` — `[server] maxUploadSize = 10` |
 | **UI alignment** | File uploader label/help explicitly states 10MB limit |
@@ -477,7 +479,7 @@ The `/cron/daily-report` endpoint uses the same zero-trust IAM model: Cloud Sche
 | `DEPLOYMENT_TARGET` | Frontend + Backend | Plain Cloud Run env (`cloud-run`) |
 | `K_SERVICE` | Frontend + Backend | Auto-injected by Cloud Run (detection signal) |
 
-**Local/Docker parity note:** Frontend `docker-compose.yml` currently passes `BACKEND_URL` but not `DEMO_PASSWORD` via `env_file`. Local/Docker runs skip IAM identity tokens entirely; Cloud Run injects secrets via Secret Manager instead of `.env` plaintext.
+**Local/Docker parity note:** Frontend `docker-compose.yml` passes `BACKEND_URL`, `DEMO_PASSWORD` and `DEMO_AUTH_DISABLED` (not the whole `env_file`, so API keys stay out of the frontend). Local/Docker runs skip IAM identity tokens entirely; Cloud Run injects secrets via Secret Manager instead of `.env` plaintext.
 
 #### Pending deliverables (GCP infrastructure)
 
@@ -611,7 +613,7 @@ ADMIN_EMAIL=
 | LLM (chat) | **google-genai** (Gemini), **openai** (OpenAI) |
 | Embeddings | Same provider SDKs via `EmbeddingService` |
 | Serialization | **pickle** (BM25 index), **json** (chunk metadata), **jsonl** (traces) |
-| Testing | **pytest** (30 tests) |
+| Testing | **pytest** (59 tests), GitHub Actions CI |
 | Containers | **Docker**, **Docker Compose** |
 | Cloud (Phase 6) | **Google Cloud Run**, **GCS volume mounts**, **Direct VPC Egress**, **Secret Manager**, **Cloud Scheduler** (Phase 7) |
 | Email (Phase 7) | **smtplib** (stdlib SMTP) |
@@ -724,12 +726,12 @@ docker compose restart backend
 
 ### Backend (`POST /upload` in `app/main.py`)
 
-1. Validate filename and `.pdf` extension
-2. Enforce **10MB maximum file size** (HTTP 413 if exceeded)
-3. Sanitize path (`Path(filename).name` — no directory traversal)
-4. Write bytes to `data/policies/{filename}`
-5. Call `build_policy_index()` — rebuilds FAISS + BM25 + `chunks.json`
-6. Call `_reload_index_state(app)` — in-memory hot reload
+1. Sanitize the name (`sanitize_pdf_filename`: basename only, letters/digits/`.`/`-`/`_`/spaces, no leading dots, `.pdf` required, stem capped at 100 characters)
+2. Read at most 10MB + 1 byte (HTTP 413 if exceeded); empty files are rejected
+3. Validate the content (`validate_pdf_contents`): PDF header, parsable by pypdf, not encrypted, at least one page with extractable text (HTTP 400 otherwise)
+4. Refuse a different document whose name matches a stored policy, case-insensitively (HTTP 409); identical bytes are accepted as a re-upload
+5. Write to a hidden `.upload-*.part` file and move it to `data/policies/{name}`
+6. Call `build_policy_index()` and `_reload_index_state(app)`; on failure, remove the newly added file and reload the previous index from disk (if that fails too, `index_ready` is false)
 7. Return `UploadResponse` with `filename`, `chunk_count`, `vector_count`, `index_built_at`
 
 ### Frontend (sidebar)
@@ -739,7 +741,7 @@ docker compose restart backend
 - Streamlit `maxUploadSize = 10` enforced via `frontend/.streamlit/config.toml`
 - `st.spinner("Processing and Indexing...")` during upload
 - `httpx` POST with 300s timeout (embedding API can be slow)
-- Session key `last_upload_key = f"{name}:{size}"` prevents duplicate re-index on Streamlit reruns
+- Session key `last_upload_key` (the uploader's per-selection `file_id`) sends each selection once, including failed ones; the error stays visible, and removing and re-adding the file retries
 - Success toast shows chunk/vector counts; `st.rerun()` refreshes metadata metrics
 
 ---
@@ -753,7 +755,8 @@ GEMINI_API_KEY=
 OPENAI_API_KEY=
 DEPLOYMENT_TARGET=local            # local | docker | cloud-run
 BACKEND_URL=http://127.0.0.1:8000  # frontend → backend URL
-DEMO_PASSWORD=                     # Streamlit demo gateway (default fallback: suku-pulse)
+DEMO_PASSWORD=                     # Streamlit demo gateway (required; no default)
+DEMO_AUTH_DISABLED=                # loopback-only local development; refused in Compose and on Cloud Run
 FAISS_INDEX_PATH=storage/faiss.index
 BM25_INDEX_PATH=storage/bm25.pkl
 CHUNKS_PATH=storage/chunks.json
@@ -766,14 +769,16 @@ POLICIES_DIR=data/policies
 
 ## Test Suite Summary
 
-**30 pytest tests** across:
+**59 pytest tests** across:
 
 | Module | File | Coverage |
 |--------|------|----------|
 | Tracer | `test_tracer.py` | JSONL write/read |
 | Index build | `test_build_index.py` | Chunking, FAISS, BM25 persistence |
-| Hybrid RRF | `test_hybrid.py`, `test_hybrid_retrieval.py` | RRF math, pay-per-hour retrieval scenario |
-| LLM adapters | `test_llm_factory.py` | Gemini message formatting, response parsing |
+| Hybrid RRF | `test_hybrid.py`, `test_hybrid_retrieval.py` | RRF math; fused ranking that fails if the dense or BM25 leg is removed |
+| Frontend gate | `test_frontend_auth.py` | Fail-closed demo password, loopback-only opt-out, published password refused, session recheck, Streamlit AppTest |
+| Upload | `test_upload.py`, `test_frontend_upload.py` | PDF content checks, name sanitizing, collisions, cleanup after failed rebuilds; frontend sends a failed upload once |
+| LLM adapters | `test_llm_factory.py` | Gemini message formatting, response parsing, refusal to replay a tool-call turn without its original content |
 | Orchestrator | `test_orchestrator.py` | Tool loop, trace capture |
 | API | `test_api.py` | /health, /metadata, /agent, /upload |
 
@@ -789,7 +794,7 @@ pytest tests/ -v
 ```bash
 # Setup
 python -m venv .venv && source .venv/bin/activate  # or .\venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 cp .env.example .env  # set GEMINI_API_KEY
 
 # Build index
@@ -799,7 +804,7 @@ python scripts/build_index.py
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
 # Frontend
-BACKEND_URL=http://127.0.0.1:8000 streamlit run frontend/streamlit_app.py
+DEMO_PASSWORD=<your password> BACKEND_URL=http://127.0.0.1:8000 streamlit run frontend/streamlit_app.py --server.address 127.0.0.1
 
 # Docker
 docker compose up --build
@@ -812,7 +817,7 @@ docker compose up --build
 
 1. **Gemini SDK Migration** — Migrated from legacy `google-genai` to unified `google-genai` SDK (v2.18.1+) to support Gemini 3.x models (`gemini-3.6-flash`). The new SDK automatically handles `thought_signature` preservation for function calling, which is mandatory for Gemini 3.x but was missing in the legacy SDK. **Impact:** All chat and embedding calls now use `genai.Client()` instead of `genai.configure()`; response objects are native SDK `Content` types. Deployed model is **`gemini-3.6-flash`**.
 2. **GCS policies mount (Phase 6)** — Index artifacts persist via GCS volume at `/app/storage`; `data/policies/` requires a separate persistence strategy (second GCS mount or shared bucket prefix) for uploaded PDFs to survive Cloud Run restarts.
-3. **`DEMO_PASSWORD` in Docker Compose** — Frontend service does not yet load `env_file`; Cloud Run deployment must inject `DEMO_PASSWORD` (via Secret Manager) and `BACKEND_URL` explicitly on the frontend service.
+3. **`DEMO_PASSWORD` in Docker Compose** — Frontend service receives `DEMO_PASSWORD` and `DEMO_AUTH_DISABLED` from `.env` via compose interpolation; Cloud Run deployment must inject `DEMO_PASSWORD` (via Secret Manager) and `BACKEND_URL` explicitly on the frontend service.
 4. **Backend ingress + IAM (Phase 6 + 7)** — Backend **must** use `--ingress=internal --no-allow-unauthenticated`. Two **separate** `roles/run.invoker` grants on the backend service: (a) frontend SA for chat/upload, (b) Scheduler SA for `/cron/daily-report`. Confirm both members appear in `gcloud run services get-iam-policy`. Frontend **must** attach cached IAM identity tokens on httpx calls (cloud-run only).
 5. **Frontend VPC egress (Phase 6)** — Frontend **must** use `--vpc-egress=all-traffic` to reach internal-ingress backend over VPC networking.
 6. **GCS FUSE single-writer (Phase 6)** — Backend **must** use `--max-instances=1` and `run.googleapis.com/execution-environment: gen2`; deliberate trade-off sacrificing horizontal scale for index consistency.
