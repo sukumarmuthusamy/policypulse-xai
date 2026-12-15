@@ -1,0 +1,18 @@
+# Direct runtime dependencies of the backend (and the Streamlit frontend).
+# Edit this file, then regenerate the pinned lock with:
+#   uv pip compile requirements.in --universal --python-version 3.13 -o requirements.txt
+fastapi
+# Required by FastAPI for multipart form parsing on POST /upload.
+python-multipart
+uvicorn[standard]
+streamlit
+httpx
+pydantic
+pydantic-settings
+faiss-cpu
+numpy
+pypdf
+rank-bm25
+google-genai
+openai
+python-dotenv

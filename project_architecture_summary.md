@@ -69,11 +69,12 @@ policypulse/
 │   ├── faiss.index
 │   ├── bm25.pkl
 │   └── chunks.json
-├── tests/                         # 30 pytest unit/integration tests
+├── tests/                         # 59 pytest unit/integration tests
 ├── backend.Dockerfile
 ├── frontend.Dockerfile
 ├── docker-compose.yml
-├── requirements.txt
+├── requirements.in / requirements.txt          # direct deps / pinned lock
+├── requirements-dev.in / requirements-dev.txt  # + pytest (CI)
 ├── pytest.ini
 ├── .env.example
 └── .dockerignore
@@ -90,7 +91,7 @@ policypulse/
 **Deliverables:**
 | File | Role |
 |------|------|
-| `requirements.txt` | Lean Python dependency set |
+| `requirements.txt` | Pinned lock compiled from `requirements.in` (uv); used by backend image and CI |
 | `.env.example` | Environment variable template |
 | `.gitignore` | Excludes venv, secrets, index artifacts |
 | `pytest.ini` | `pythonpath = .` for reliable test imports |
@@ -611,7 +612,7 @@ ADMIN_EMAIL=
 | LLM (chat) | **google-genai** (Gemini), **openai** (OpenAI) |
 | Embeddings | Same provider SDKs via `EmbeddingService` |
 | Serialization | **pickle** (BM25 index), **json** (chunk metadata), **jsonl** (traces) |
-| Testing | **pytest** (30 tests) |
+| Testing | **pytest** (59 tests), GitHub Actions CI |
 | Containers | **Docker**, **Docker Compose** |
 | Cloud (Phase 6) | **Google Cloud Run**, **GCS volume mounts**, **Direct VPC Egress**, **Secret Manager**, **Cloud Scheduler** (Phase 7) |
 | Email (Phase 7) | **smtplib** (stdlib SMTP) |
@@ -767,13 +768,14 @@ POLICIES_DIR=data/policies
 
 ## Test Suite Summary
 
-**30 pytest tests** across:
+**59 pytest tests** across:
 
 | Module | File | Coverage |
 |--------|------|----------|
 | Tracer | `test_tracer.py` | JSONL write/read |
 | Index build | `test_build_index.py` | Chunking, FAISS, BM25 persistence |
-| Hybrid RRF | `test_hybrid.py`, `test_hybrid_retrieval.py` | RRF math, pay-per-hour retrieval scenario |
+| Hybrid RRF | `test_hybrid.py`, `test_hybrid_retrieval.py` | RRF math; fused ranking that fails if the dense or BM25 leg is removed |
+| Frontend gate | `test_frontend_auth.py` | Fail-closed demo password, local opt-out, Streamlit AppTest |
 | LLM adapters | `test_llm_factory.py` | Gemini message formatting, response parsing |
 | Orchestrator | `test_orchestrator.py` | Tool loop, trace capture |
 | API | `test_api.py` | /health, /metadata, /agent, /upload |
@@ -790,7 +792,7 @@ pytest tests/ -v
 ```bash
 # Setup
 python -m venv .venv && source .venv/bin/activate  # or .\venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 cp .env.example .env  # set GEMINI_API_KEY
 
 # Build index

@@ -83,7 +83,7 @@ The production deployment uses Google Cloud Run with GCS-backed persistent stora
 | PDF Parsing | pypdf |
 | LLM & Embeddings | google-genai (Gemini), openai |
 | Configuration | pydantic-settings, python-dotenv |
-| Testing | pytest (30 tests) |
+| Testing | pytest (59 tests), GitHub Actions CI |
 | Containers | Docker, Docker Compose |
 
 ---
@@ -247,7 +247,7 @@ python -m venv .venv
 source .venv/bin/activate          # Linux/macOS
 # .\.venv\Scripts\Activate.ps1     # Windows PowerShell
 
-pip install -r requirements.txt
+pip install -r requirements-dev.txt   # pinned runtime + test dependencies
 cp .env.example .env               # configure API keys
 
 # Build index
@@ -256,14 +256,26 @@ python scripts/build_index.py
 # Terminal 1 — Backend
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
-# Terminal 2 — Frontend
-BACKEND_URL=http://127.0.0.1:8000 streamlit run frontend/streamlit_app.py
+# Terminal 2 — Frontend (reads its settings from the shell, not from .env)
+# Use DEMO_PASSWORD=<your password> instead to test the gate locally.
+DEMO_AUTH_DISABLED=true BACKEND_URL=http://127.0.0.1:8000 streamlit run frontend/streamlit_app.py
 ```
 
 ### Run tests
 
 ```bash
 pytest tests/ -v
+```
+
+The same suite runs in GitHub Actions on every push and pull request (`.github/workflows/ci.yml`). Tests use fakes and mocks, so no API keys or network access are needed.
+
+### Dependencies
+
+`requirements.in` lists direct dependencies; `requirements.txt` is the pinned lock used by `backend.Dockerfile` and CI. `requirements-dev.txt` adds pytest on top of the same pins. After editing an `.in` file, regenerate the locks:
+
+```bash
+uv pip compile requirements.in --universal --python-version 3.13 -o requirements.txt
+uv pip compile requirements-dev.in --universal --python-version 3.13 -o requirements-dev.txt
 ```
 
 ### Verification scripts
