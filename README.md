@@ -123,7 +123,7 @@ GEMINI_API_KEY=your_gemini_api_key_here
 
 > **OpenAI users:** Set `MODEL_PROVIDER=openai`, `MODEL_NAME=gpt-4o-mini`, and `OPENAI_API_KEY`.
 >
-> **Demo protection:** Set `DEMO_PASSWORD` in `.env`. There is no default password: if it is unset or blank, the frontend shows a configuration error and refuses access. For local development only, `DEMO_AUTH_DISABLED=true` turns the gate off; it is ignored on Cloud Run. See [Demo access security boundary](#demo-access-security-boundary).
+> **Demo protection:** Set `DEMO_PASSWORD` in `.env`; Docker Compose requires it. There is no default password: if it is unset or blank, the frontend shows a configuration error and refuses access. `DEMO_AUTH_DISABLED=true` turns the gate off only for a Streamlit server you run yourself on `127.0.0.1` (see [Local Development](#local-development)); it is refused in Docker Compose and on Cloud Run. See [Demo access security boundary](#demo-access-security-boundary).
 
 ### 3. Add policy documents
 
@@ -168,6 +168,8 @@ docker compose up --build
 | **API** | [http://localhost:8000](http://localhost:8000) | REST endpoints |
 | **Health check** | [http://localhost:8000/health](http://localhost:8000/health) | Liveness probe |
 | **Metadata** | [http://localhost:8000/metadata](http://localhost:8000/metadata) | Provider, index stats, latency rollups |
+
+Both ports are published on `127.0.0.1` only, so they are reachable from this machine but not from the rest of the network. The API has no application-level auth, so keep it that way. To show the UI to other machines, start Compose with `FRONTEND_BIND_ADDRESS=0.0.0.0` and a strong `DEMO_PASSWORD`; the API stays on loopback.
 
 ### 7. Stop the application
 
@@ -257,8 +259,10 @@ python scripts/build_index.py
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
 # Terminal 2 — Frontend (reads its settings from the shell, not from .env)
-# Use DEMO_PASSWORD=<your password> instead to test the gate locally.
-DEMO_AUTH_DISABLED=true BACKEND_URL=http://127.0.0.1:8000 streamlit run frontend/streamlit_app.py
+# The opt-out works only with --server.address 127.0.0.1. Use DEMO_PASSWORD=<your password>
+# instead to test the gate locally.
+DEMO_AUTH_DISABLED=true BACKEND_URL=http://127.0.0.1:8000 \
+  streamlit run frontend/streamlit_app.py --server.address 127.0.0.1
 ```
 
 ### Run tests
@@ -298,7 +302,8 @@ python scripts/verify_agent.py     # End-to-end agent smoke test
 | `DEPLOYMENT_TARGET` | `local` | Deployment context: `local`, `docker`, `cloud-run` |
 | `BACKEND_URL` | `http://127.0.0.1:8000` | Frontend → backend URL |
 | `DEMO_PASSWORD` | — (required) | Streamlit demo gateway password. No fallback: the UI refuses access while unset or blank |
-| `DEMO_AUTH_DISABLED` | — | Local development only: `true` runs the UI without the password gate. Refused on Cloud Run |
+| `DEMO_AUTH_DISABLED` | — | Local development only: `true` runs the UI without the password gate when Streamlit listens on a loopback address. Refused otherwise, including in Docker Compose and on Cloud Run |
+| `FRONTEND_BIND_ADDRESS` | `127.0.0.1` | Docker Compose only: host address the UI port is published on |
 | `POLICIES_DIR` | `data/policies` | Source PDF directory |
 | `FAISS_INDEX_PATH` | `storage/faiss.index` | Dense index path |
 | `BM25_INDEX_PATH` | `storage/bm25.pkl` | Sparse index path |
@@ -311,9 +316,12 @@ python scripts/verify_agent.py     # End-to-end agent smoke test
 The Streamlit password gate exists to stop strangers from spending LLM tokens on a public demo. It is not user authentication.
 
 - **Fails closed:** with `DEMO_PASSWORD` unset or blank, no password form is offered and the chat stays hidden. There is no built-in password.
-- **Local opt-out:** `DEMO_AUTH_DISABLED=true` runs the UI without a gate, for development on your own machine. It is refused when the frontend detects Cloud Run (`K_SERVICE` or `DEPLOYMENT_TARGET=cloud-run`).
+- **Published password refused:** earlier versions of this repository shipped a default password in the code and README. That default is gone, and a `DEMO_PASSWORD` explicitly set to the same value is refused as well, because it is public. If any deployment ever used it, or a password was shared, rotate it.
+- **Local opt-out:** `DEMO_AUTH_DISABLED=true` runs the UI without a gate, but only when Streamlit listens on a loopback address (`--server.address 127.0.0.1`). Streamlit's default listens on every interface, and so does the container, so the opt-out is refused there. It is also refused when the frontend detects Cloud Run (`K_SERVICE` or `DEPLOYMENT_TARGET=cloud-run`). The check looks at Streamlit's own listen address; it can't see a reverse proxy or port forward that you put in front of a loopback server.
+- **Sessions:** the configuration is checked on every page run. A browser session unlocked with one password locks again if `DEMO_PASSWORD` changes or becomes invalid while the server is running.
 - **Comparison:** passwords are compared in constant time; surrounding whitespace in the configured value (for example a trailing newline from Secret Manager) is ignored.
-- **Backend:** the FastAPI service has no application-level auth. On Cloud Run it relies on internal-only ingress and IAM invoker bindings; in Docker Compose, port 8000 is reachable by anything that can reach the host.
+- **Not covered:** there is no rate limit on password attempts and no per-user identity.
+- **Backend:** the FastAPI service has no application-level auth. On Cloud Run it relies on internal-only ingress and IAM invoker bindings. In Docker Compose it is published on `127.0.0.1:8000` only, and the frontend reaches it over the Compose network; anything that can run code on the host, or reach that network, can still call it.
 
 ---
 

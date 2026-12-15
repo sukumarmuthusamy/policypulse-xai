@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import ipaddress
 import os
 import time
 from typing import Any, Mapping
@@ -14,9 +16,13 @@ DEFAULT_BACKEND_URL = "http://127.0.0.1:8000"
 REQUEST_TIMEOUT_SECONDS = 120.0
 METADATA_TIMEOUT_SECONDS = 5.0
 UPLOAD_TIMEOUT_SECONDS = 300.0
-# Explicit local-only opt-out for the demo password gate. Ignored on Cloud Run.
+# Explicit local-only opt-out for the demo password gate. Honoured only when Streamlit
+# listens on a loopback address, and never on Cloud Run.
 DEMO_AUTH_DISABLED_ENV = "DEMO_AUTH_DISABLED"
 _TRUTHY_VALUES = {"1", "true", "yes", "on"}
+# SHA-256 of the demo password that earlier versions of this repository published as a
+# built-in default. A configured DEMO_PASSWORD with this value is refused: it is public.
+_PUBLISHED_PASSWORD_SHA256 = "f10ca000fdd2c245f52fbf7c89fa5777d9e993a98d94bde93fca846fcdf193b4"
 _IDENTITY_TOKEN_TTL_SECONDS = 50 * 60
 _identity_token_cache: dict[str, float | str] = {"token": "", "expires_at": 0.0}
 
@@ -71,35 +77,86 @@ class DemoAuthConfigError(RuntimeError):
     """Raised when the demo password gate is not configured safely."""
 
 
-def resolve_demo_auth(env: Mapping[str, str] | None = None) -> str | None:
+def get_server_address() -> str | None:
+    """Return the address Streamlit was told to listen on (None means all interfaces)."""
+    try:
+        address = st.get_option("server.address")
+    except Exception:
+        return None
+    return str(address).strip() if address else None
+
+
+def is_loopback_address(address: str | None) -> bool:
+    """True only for an explicit loopback listen address such as 127.0.0.1 or ::1."""
+    if not address:
+        # Streamlit's default (unset) listens on every interface.
+        return False
+    host = address.strip().strip("[]")
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _password_sha256(password: str) -> str:
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
+def resolve_demo_auth(
+    env: Mapping[str, str] | None = None,
+    server_address: str | None = None,
+) -> str | None:
     """Return the configured demo password, or None when auth is explicitly disabled.
 
     Security boundary:
     - A non-empty ``DEMO_PASSWORD`` (surrounding whitespace ignored) enables the gate.
     - There is no built-in fallback password. An unset or blank ``DEMO_PASSWORD``
-      fails closed with ``DemoAuthConfigError``.
-    - Local development may opt out explicitly with ``DEMO_AUTH_DISABLED=true``.
-      The opt-out is refused on Cloud Run, where the frontend is publicly reachable.
+      fails closed with ``DemoAuthConfigError``, and so does a configured value equal
+      to the default that older versions of this repository published.
+    - Local development may opt out with ``DEMO_AUTH_DISABLED=true``, but only when
+      Streamlit listens on a loopback address (for example
+      ``--server.address 127.0.0.1``), so the ungated UI is not offered to the network.
+      The opt-out is always refused on Cloud Run.
+
+    ``env`` defaults to ``os.environ`` and ``server_address`` to Streamlit's
+    ``server.address`` option; both are parameters so the rules can be tested directly.
     """
     env = os.environ if env is None else env
 
     password = (env.get("DEMO_PASSWORD") or "").strip()
     if password:
+        if hmac.compare_digest(_password_sha256(password), _PUBLISHED_PASSWORD_SHA256):
+            raise DemoAuthConfigError(
+                "DEMO_PASSWORD is set to a password that was published in this "
+                "repository's history. Choose a new value."
+            )
         return password
 
     auth_disabled = (env.get(DEMO_AUTH_DISABLED_ENV) or "").strip().lower() in _TRUTHY_VALUES
-    if auth_disabled and not is_cloud_run_deployment(env):
-        return None
+    if not auth_disabled:
+        raise DemoAuthConfigError(
+            "DEMO_PASSWORD is not set. Set it to a non-empty value, or for local "
+            f"development only set {DEMO_AUTH_DISABLED_ENV}=true and run Streamlit with "
+            "--server.address 127.0.0.1."
+        )
 
-    if auth_disabled:
+    if is_cloud_run_deployment(env):
         raise DemoAuthConfigError(
             f"{DEMO_AUTH_DISABLED_ENV} is not allowed on Cloud Run. "
             "Set DEMO_PASSWORD (for example from Secret Manager)."
         )
-    raise DemoAuthConfigError(
-        "DEMO_PASSWORD is not set. Set it to a non-empty value, or for local "
-        f"development only set {DEMO_AUTH_DISABLED_ENV}=true to run without the password gate."
-    )
+
+    if server_address is None:
+        server_address = get_server_address()
+    if not is_loopback_address(server_address):
+        raise DemoAuthConfigError(
+            f"{DEMO_AUTH_DISABLED_ENV} is only allowed when Streamlit listens on a "
+            "loopback address (run with --server.address 127.0.0.1). This server "
+            f"listens on {server_address or 'all interfaces'}; set DEMO_PASSWORD instead."
+        )
+    return None
 
 
 def is_password_correct(candidate: str, expected: str) -> bool:
@@ -114,8 +171,8 @@ def init_session_state() -> None:
         st.session_state.messages = []
     if "last_upload_key" not in st.session_state:
         st.session_state.last_upload_key = None
-    if "password_correct" not in st.session_state:
-        st.session_state.password_correct = False
+    if "auth_fingerprint" not in st.session_state:
+        st.session_state.auth_fingerprint = None
 
 
 def score_to_match_percent(score: float) -> int:
@@ -396,20 +453,28 @@ def handle_user_input(backend_url: str, prompt: str) -> None:
 
 
 def render_password_gateway() -> bool:
-    """Render a password gate for public demo protection. Fails closed when misconfigured."""
-    if st.session_state.password_correct:
-        return True
+    """Render a password gate for public demo protection. Fails closed when misconfigured.
 
+    The configuration is re-checked on every rerun, and a session stays unlocked only
+    while the configured password is the one it was unlocked with.
+    """
     try:
         expected_password = resolve_demo_auth()
     except DemoAuthConfigError as error:
+        st.session_state.auth_fingerprint = None
         st.title("PolicyPulse Demo Access")
         st.error(f"Demo access is not configured: {error}")
         return False
 
     if expected_password is None:
-        # Explicit local-development opt-out (never honoured on Cloud Run).
+        # Explicit local-development opt-out (loopback only, never on Cloud Run).
         return True
+
+    expected_fingerprint = _password_sha256(expected_password)
+    session_fingerprint = st.session_state.auth_fingerprint
+    if session_fingerprint and hmac.compare_digest(session_fingerprint, expected_fingerprint):
+        return True
+    st.session_state.auth_fingerprint = None
 
     st.title("PolicyPulse Demo Access")
     st.caption(
@@ -418,7 +483,7 @@ def render_password_gateway() -> bool:
     password = st.text_input("Enter demo password", type="password")
 
     if is_password_correct(password, expected_password):
-        st.session_state.password_correct = True
+        st.session_state.auth_fingerprint = expected_fingerprint
         st.rerun()
     elif password:
         st.error("Incorrect password. Please try again.")

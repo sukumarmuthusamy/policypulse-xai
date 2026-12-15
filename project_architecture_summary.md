@@ -239,7 +239,7 @@ policypulse/
 |------|------|
 | `backend.Dockerfile` | `python:3.13-slim`, full `requirements.txt`, `PYTHONPATH=/app`, uvicorn on **8000** |
 | `frontend.Dockerfile` | `python:3.13-slim`, minimal deps (`streamlit`, `httpx`), port **8501** |
-| `docker-compose.yml` | Backend + frontend, `depends_on`, env wiring, volumes |
+| `docker-compose.yml` | Backend + frontend, `depends_on`, env wiring, volumes; host ports published on `127.0.0.1` (backend always, frontend unless `FRONTEND_BIND_ADDRESS` is set) |
 | `.dockerignore` | Excludes `.venv`, `.env`, tests, caches (secrets not baked into images) |
 
 **Compose volumes (backend):**
@@ -271,7 +271,7 @@ streamlit run frontend/streamlit_app.py --server.port=8501 --server.address=0.0.
 
 | Deliverable | Implementation |
 |-------------|----------------|
-| **Password gateway** | `frontend/streamlit_app.py` — `DEMO_PASSWORD` env var (required, no default; fails closed when unset; `DEMO_AUTH_DISABLED=true` local-only opt-out); blocks sidebar/chat until authenticated |
+| **Password gateway** | `frontend/streamlit_app.py` — `DEMO_PASSWORD` env var (required, no default; fails closed when unset; the formerly published default is refused; `DEMO_AUTH_DISABLED=true` honoured only when Streamlit listens on loopback and never on Cloud Run); configuration re-checked on every run; blocks sidebar/chat until authenticated |
 | **Backend upload guardrail** | `app/main.py` — `MAX_UPLOAD_SIZE_BYTES = 10MB`; returns HTTP 413 when exceeded |
 | **Streamlit upload guardrail** | `frontend/.streamlit/config.toml` — `[server] maxUploadSize = 10` |
 | **UI alignment** | File uploader label/help explicitly states 10MB limit |
@@ -755,7 +755,7 @@ OPENAI_API_KEY=
 DEPLOYMENT_TARGET=local            # local | docker | cloud-run
 BACKEND_URL=http://127.0.0.1:8000  # frontend → backend URL
 DEMO_PASSWORD=                     # Streamlit demo gateway (required; no default)
-DEMO_AUTH_DISABLED=                # local development only; ignored on Cloud Run
+DEMO_AUTH_DISABLED=                # loopback-only local development; refused in Compose and on Cloud Run
 FAISS_INDEX_PATH=storage/faiss.index
 BM25_INDEX_PATH=storage/bm25.pkl
 CHUNKS_PATH=storage/chunks.json
@@ -802,7 +802,7 @@ python scripts/build_index.py
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
 # Frontend
-BACKEND_URL=http://127.0.0.1:8000 streamlit run frontend/streamlit_app.py
+DEMO_PASSWORD=<your password> BACKEND_URL=http://127.0.0.1:8000 streamlit run frontend/streamlit_app.py --server.address 127.0.0.1
 
 # Docker
 docker compose up --build
