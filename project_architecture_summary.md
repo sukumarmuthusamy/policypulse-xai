@@ -75,6 +75,7 @@ policypulse/
 ├── docker-compose.yml
 ├── requirements.in / requirements.txt          # direct deps / pinned lock
 ├── requirements-dev.in / requirements-dev.txt  # + pytest (CI)
+├── requirements-frontend.in / .txt               # frontend image lock (subset, same pins)
 ├── pytest.ini
 ├── .env.example
 └── .dockerignore
@@ -238,7 +239,7 @@ policypulse/
 | File | Role |
 |------|------|
 | `backend.Dockerfile` | `python:3.13-slim`, full `requirements.txt`, `PYTHONPATH=/app`, uvicorn on **8000** |
-| `frontend.Dockerfile` | `python:3.13-slim`, minimal deps (`streamlit`, `httpx`), port **8501** |
+| `frontend.Dockerfile` | `python:3.13-slim`, pinned `requirements-frontend.txt` (`streamlit`, `httpx`, `google-auth[requests]`, constrained to the backend lock), port **8501** |
 | `docker-compose.yml` | Backend + frontend, `depends_on`, env wiring, volumes; host ports published on `127.0.0.1` (backend always, frontend unless `FRONTEND_BIND_ADDRESS` is set) |
 | `.dockerignore` | Excludes `.venv`, `.env`, tests, caches (secrets not baked into images) |
 

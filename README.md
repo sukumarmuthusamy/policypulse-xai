@@ -275,11 +275,12 @@ The same suite runs in GitHub Actions on every push and pull request (`.github/w
 
 ### Dependencies
 
-`requirements.in` lists direct dependencies; `requirements.txt` is the pinned lock used by `backend.Dockerfile` and CI. `requirements-dev.txt` adds pytest on top of the same pins. After editing an `.in` file, regenerate the locks:
+`requirements.in` lists direct dependencies; `requirements.txt` is the pinned lock used by `backend.Dockerfile` and CI. `requirements-dev.txt` adds pytest on top of the same pins. `requirements-frontend.txt` is the frontend image's lock: only Streamlit, httpx and google-auth with their dependencies, constrained to the same versions as `requirements.txt`. After editing an `.in` file, regenerate the locks:
 
 ```bash
 uv pip compile requirements.in --universal --python-version 3.13 -o requirements.txt
 uv pip compile requirements-dev.in --universal --python-version 3.13 -o requirements-dev.txt
+uv pip compile requirements-frontend.in --universal --python-version 3.13 -o requirements-frontend.txt
 ```
 
 ### Verification scripts

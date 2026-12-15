@@ -1,0 +1,8 @@
+# Direct dependencies of the Streamlit frontend image (frontend.Dockerfile), constrained to
+# the backend lock so both services run the same versions. Regenerate with:
+#   uv pip compile requirements-frontend.in --universal --python-version 3.13 -o requirements-frontend.txt
+-c requirements.txt
+streamlit
+httpx
+# Cloud Run identity tokens (google.auth.transport.requests, google.oauth2.id_token).
+google-auth[requests]
