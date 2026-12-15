@@ -4,8 +4,11 @@ services:
       context: .
       dockerfile: backend.Dockerfile
     container_name: policypulse-backend
+    # The API has no application-level auth, so it is published on the host's loopback
+    # interface only: http://localhost:8000 works on this machine, but other hosts on the
+    # network cannot reach it. The frontend reaches it over the Compose network instead.
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     env_file:
       - .env
     environment:
@@ -25,15 +28,17 @@ services:
       context: .
       dockerfile: frontend.Dockerfile
     container_name: policypulse-frontend
+    # Loopback only by default. To show the demo to other machines, set
+    # FRONTEND_BIND_ADDRESS=0.0.0.0 together with a strong DEMO_PASSWORD.
     ports:
-      - "8501:8501"
+      - "${FRONTEND_BIND_ADDRESS:-127.0.0.1}:8501:8501"
     depends_on:
       - backend
     environment:
       BACKEND_URL: http://backend:8000
       # Only the gate settings are passed through, so API keys stay out of the frontend.
-      # The frontend refuses access unless DEMO_PASSWORD is set or, for local use only,
-      # DEMO_AUTH_DISABLED=true.
+      # The frontend refuses access unless DEMO_PASSWORD is set. DEMO_AUTH_DISABLED is
+      # refused here because the container listens on a non-loopback address.
       DEMO_PASSWORD: ${DEMO_PASSWORD:-}
       DEMO_AUTH_DISABLED: ${DEMO_AUTH_DISABLED:-}
     volumes:
