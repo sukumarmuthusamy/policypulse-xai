@@ -270,7 +270,7 @@ streamlit run frontend/streamlit_app.py --server.port=8501 --server.address=0.0.
 
 | Deliverable | Implementation |
 |-------------|----------------|
-| **Password gateway** | `frontend/streamlit_app.py` — `DEMO_PASSWORD` env var (default `suku-pulse`); blocks sidebar/chat until authenticated |
+| **Password gateway** | `frontend/streamlit_app.py` — `DEMO_PASSWORD` env var (required, no default; fails closed when unset; `DEMO_AUTH_DISABLED=true` local-only opt-out); blocks sidebar/chat until authenticated |
 | **Backend upload guardrail** | `app/main.py` — `MAX_UPLOAD_SIZE_BYTES = 10MB`; returns HTTP 413 when exceeded |
 | **Streamlit upload guardrail** | `frontend/.streamlit/config.toml` — `[server] maxUploadSize = 10` |
 | **UI alignment** | File uploader label/help explicitly states 10MB limit |
@@ -477,7 +477,7 @@ The `/cron/daily-report` endpoint uses the same zero-trust IAM model: Cloud Sche
 | `DEPLOYMENT_TARGET` | Frontend + Backend | Plain Cloud Run env (`cloud-run`) |
 | `K_SERVICE` | Frontend + Backend | Auto-injected by Cloud Run (detection signal) |
 
-**Local/Docker parity note:** Frontend `docker-compose.yml` currently passes `BACKEND_URL` but not `DEMO_PASSWORD` via `env_file`. Local/Docker runs skip IAM identity tokens entirely; Cloud Run injects secrets via Secret Manager instead of `.env` plaintext.
+**Local/Docker parity note:** Frontend `docker-compose.yml` passes `BACKEND_URL`, `DEMO_PASSWORD` and `DEMO_AUTH_DISABLED` (not the whole `env_file`, so API keys stay out of the frontend). Local/Docker runs skip IAM identity tokens entirely; Cloud Run injects secrets via Secret Manager instead of `.env` plaintext.
 
 #### Pending deliverables (GCP infrastructure)
 
@@ -753,7 +753,8 @@ GEMINI_API_KEY=
 OPENAI_API_KEY=
 DEPLOYMENT_TARGET=local            # local | docker | cloud-run
 BACKEND_URL=http://127.0.0.1:8000  # frontend → backend URL
-DEMO_PASSWORD=                     # Streamlit demo gateway (default fallback: suku-pulse)
+DEMO_PASSWORD=                     # Streamlit demo gateway (required; no default)
+DEMO_AUTH_DISABLED=                # local development only; ignored on Cloud Run
 FAISS_INDEX_PATH=storage/faiss.index
 BM25_INDEX_PATH=storage/bm25.pkl
 CHUNKS_PATH=storage/chunks.json
@@ -812,7 +813,7 @@ docker compose up --build
 
 1. **Gemini SDK Migration** — Migrated from legacy `google-genai` to unified `google-genai` SDK (v2.18.1+) to support Gemini 3.x models (`gemini-3.6-flash`). The new SDK automatically handles `thought_signature` preservation for function calling, which is mandatory for Gemini 3.x but was missing in the legacy SDK. **Impact:** All chat and embedding calls now use `genai.Client()` instead of `genai.configure()`; response objects are native SDK `Content` types. Deployed model is **`gemini-3.6-flash`**.
 2. **GCS policies mount (Phase 6)** — Index artifacts persist via GCS volume at `/app/storage`; `data/policies/` requires a separate persistence strategy (second GCS mount or shared bucket prefix) for uploaded PDFs to survive Cloud Run restarts.
-3. **`DEMO_PASSWORD` in Docker Compose** — Frontend service does not yet load `env_file`; Cloud Run deployment must inject `DEMO_PASSWORD` (via Secret Manager) and `BACKEND_URL` explicitly on the frontend service.
+3. **`DEMO_PASSWORD` in Docker Compose** — Frontend service receives `DEMO_PASSWORD` and `DEMO_AUTH_DISABLED` from `.env` via compose interpolation; Cloud Run deployment must inject `DEMO_PASSWORD` (via Secret Manager) and `BACKEND_URL` explicitly on the frontend service.
 4. **Backend ingress + IAM (Phase 6 + 7)** — Backend **must** use `--ingress=internal --no-allow-unauthenticated`. Two **separate** `roles/run.invoker` grants on the backend service: (a) frontend SA for chat/upload, (b) Scheduler SA for `/cron/daily-report`. Confirm both members appear in `gcloud run services get-iam-policy`. Frontend **must** attach cached IAM identity tokens on httpx calls (cloud-run only).
 5. **Frontend VPC egress (Phase 6)** — Frontend **must** use `--vpc-egress=all-traffic` to reach internal-ingress backend over VPC networking.
 6. **GCS FUSE single-writer (Phase 6)** — Backend **must** use `--max-instances=1` and `run.googleapis.com/execution-environment: gen2`; deliberate trade-off sacrificing horizontal scale for index consistency.

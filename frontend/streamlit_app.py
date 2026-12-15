@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import hmac
 import os
 import time
-from typing import Any
+from typing import Any, Mapping
 
 import httpx
 import streamlit as st
@@ -13,7 +14,9 @@ DEFAULT_BACKEND_URL = "http://127.0.0.1:8000"
 REQUEST_TIMEOUT_SECONDS = 120.0
 METADATA_TIMEOUT_SECONDS = 5.0
 UPLOAD_TIMEOUT_SECONDS = 300.0
-DEMO_PASSWORD = os.getenv("DEMO_PASSWORD", "suku-pulse")
+# Explicit local-only opt-out for the demo password gate. Ignored on Cloud Run.
+DEMO_AUTH_DISABLED_ENV = "DEMO_AUTH_DISABLED"
+_TRUTHY_VALUES = {"1", "true", "yes", "on"}
 _IDENTITY_TOKEN_TTL_SECONDS = 50 * 60
 _identity_token_cache: dict[str, float | str] = {"token": "", "expires_at": 0.0}
 
@@ -22,11 +25,12 @@ def get_backend_url() -> str:
     return os.getenv("BACKEND_URL", DEFAULT_BACKEND_URL).rstrip("/")
 
 
-def is_cloud_run_deployment() -> bool:
+def is_cloud_run_deployment(env: Mapping[str, str] | None = None) -> bool:
     """True only on Cloud Run; local and Docker Compose skip IAM token fetch."""
-    if os.getenv("K_SERVICE"):
+    env = os.environ if env is None else env
+    if env.get("K_SERVICE"):
         return True
-    deployment_target = os.getenv("DEPLOYMENT_TARGET", "").strip().lower().replace("_", "-")
+    deployment_target = (env.get("DEPLOYMENT_TARGET") or "").strip().lower().replace("_", "-")
     return deployment_target == "cloud-run"
 
 
@@ -61,6 +65,48 @@ def get_backend_auth_headers(backend_url: str) -> dict[str, str]:
     audience = backend_url.rstrip("/")
     token = _get_cached_identity_token(audience)
     return {"Authorization": f"Bearer {token}"}
+
+
+class DemoAuthConfigError(RuntimeError):
+    """Raised when the demo password gate is not configured safely."""
+
+
+def resolve_demo_auth(env: Mapping[str, str] | None = None) -> str | None:
+    """Return the configured demo password, or None when auth is explicitly disabled.
+
+    Security boundary:
+    - A non-empty ``DEMO_PASSWORD`` (surrounding whitespace ignored) enables the gate.
+    - There is no built-in fallback password. An unset or blank ``DEMO_PASSWORD``
+      fails closed with ``DemoAuthConfigError``.
+    - Local development may opt out explicitly with ``DEMO_AUTH_DISABLED=true``.
+      The opt-out is refused on Cloud Run, where the frontend is publicly reachable.
+    """
+    env = os.environ if env is None else env
+
+    password = (env.get("DEMO_PASSWORD") or "").strip()
+    if password:
+        return password
+
+    auth_disabled = (env.get(DEMO_AUTH_DISABLED_ENV) or "").strip().lower() in _TRUTHY_VALUES
+    if auth_disabled and not is_cloud_run_deployment(env):
+        return None
+
+    if auth_disabled:
+        raise DemoAuthConfigError(
+            f"{DEMO_AUTH_DISABLED_ENV} is not allowed on Cloud Run. "
+            "Set DEMO_PASSWORD (for example from Secret Manager)."
+        )
+    raise DemoAuthConfigError(
+        "DEMO_PASSWORD is not set. Set it to a non-empty value, or for local "
+        f"development only set {DEMO_AUTH_DISABLED_ENV}=true to run without the password gate."
+    )
+
+
+def is_password_correct(candidate: str, expected: str) -> bool:
+    """Compare passwords in constant time; an empty candidate never matches."""
+    if not candidate or not expected:
+        return False
+    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
 
 
 def init_session_state() -> None:
@@ -350,8 +396,19 @@ def handle_user_input(backend_url: str, prompt: str) -> None:
 
 
 def render_password_gateway() -> bool:
-    """Render a simple password gate for public demo protection."""
+    """Render a password gate for public demo protection. Fails closed when misconfigured."""
     if st.session_state.password_correct:
+        return True
+
+    try:
+        expected_password = resolve_demo_auth()
+    except DemoAuthConfigError as error:
+        st.title("PolicyPulse Demo Access")
+        st.error(f"Demo access is not configured: {error}")
+        return False
+
+    if expected_password is None:
+        # Explicit local-development opt-out (never honoured on Cloud Run).
         return True
 
     st.title("PolicyPulse Demo Access")
@@ -360,7 +417,7 @@ def render_password_gateway() -> bool:
     )
     password = st.text_input("Enter demo password", type="password")
 
-    if password == DEMO_PASSWORD:
+    if is_password_correct(password, expected_password):
         st.session_state.password_correct = True
         st.rerun()
     elif password:

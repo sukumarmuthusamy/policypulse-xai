@@ -31,6 +31,11 @@ services:
       - backend
     environment:
       BACKEND_URL: http://backend:8000
+      # Only the gate settings are passed through, so API keys stay out of the frontend.
+      # The frontend refuses access unless DEMO_PASSWORD is set or, for local use only,
+      # DEMO_AUTH_DISABLED=true.
+      DEMO_PASSWORD: ${DEMO_PASSWORD:-}
+      DEMO_AUTH_DISABLED: ${DEMO_AUTH_DISABLED:-}
     volumes:
       - ./frontend/.streamlit:/app/.streamlit
     restart: unless-stopped

@@ -123,7 +123,7 @@ GEMINI_API_KEY=your_gemini_api_key_here
 
 > **OpenAI users:** Set `MODEL_PROVIDER=openai`, `MODEL_NAME=gpt-4o-mini`, and `OPENAI_API_KEY`.
 >
-> **Demo protection:** Set `DEMO_PASSWORD` in `.env` to secure public demos. If omitted, the frontend uses `suku-pulse` as the fallback password.
+> **Demo protection:** Set `DEMO_PASSWORD` in `.env`. There is no default password: if it is unset or blank, the frontend shows a configuration error and refuses access. For local development only, `DEMO_AUTH_DISABLED=true` turns the gate off; it is ignored on Cloud Run. See [Demo access security boundary](#demo-access-security-boundary).
 
 ### 3. Add policy documents
 
@@ -285,13 +285,23 @@ python scripts/verify_agent.py     # End-to-end agent smoke test
 | `OPENAI_API_KEY` | — | Required when `MODEL_PROVIDER=openai` |
 | `DEPLOYMENT_TARGET` | `local` | Deployment context: `local`, `docker`, `cloud-run` |
 | `BACKEND_URL` | `http://127.0.0.1:8000` | Frontend → backend URL |
-| `DEMO_PASSWORD` | `suku-pulse` (fallback) | Streamlit demo gateway password; override in `.env` for production/demo deployments |
+| `DEMO_PASSWORD` | — (required) | Streamlit demo gateway password. No fallback: the UI refuses access while unset or blank |
+| `DEMO_AUTH_DISABLED` | — | Local development only: `true` runs the UI without the password gate. Refused on Cloud Run |
 | `POLICIES_DIR` | `data/policies` | Source PDF directory |
 | `FAISS_INDEX_PATH` | `storage/faiss.index` | Dense index path |
 | `BM25_INDEX_PATH` | `storage/bm25.pkl` | Sparse index path |
 | `CHUNKS_PATH` | `storage/chunks.json` | Chunk metadata path |
 | `LOG_PATH` | `structured_logs.jsonl` | JSONL trace log path |
 | `MAX_TOOL_ITERATIONS` | `5` | Agent tool-calling loop cap |
+
+### Demo access security boundary
+
+The Streamlit password gate exists to stop strangers from spending LLM tokens on a public demo. It is not user authentication.
+
+- **Fails closed:** with `DEMO_PASSWORD` unset or blank, no password form is offered and the chat stays hidden. There is no built-in password.
+- **Local opt-out:** `DEMO_AUTH_DISABLED=true` runs the UI without a gate, for development on your own machine. It is refused when the frontend detects Cloud Run (`K_SERVICE` or `DEPLOYMENT_TARGET=cloud-run`).
+- **Comparison:** passwords are compared in constant time; surrounding whitespace in the configured value (for example a trailing newline from Secret Manager) is ignored.
+- **Backend:** the FastAPI service has no application-level auth. On Cloud Run it relies on internal-only ingress and IAM invoker bindings; in Docker Compose, port 8000 is reachable by anything that can reach the host.
 
 ---
 
