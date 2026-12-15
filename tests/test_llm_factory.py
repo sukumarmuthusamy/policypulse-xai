@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+from pydantic import ValidationError
+
 from app.agents.schemas import ChatMessage, MessageRole, UnifiedToolCall
 from app.services.llm_factory import GeminiLLMClient
 
@@ -77,18 +80,23 @@ def test_from_gemini_response_prefers_tool_calls_over_text() -> None:
     assert result.content == "Checking policies."
 
 
-def test_to_gemini_contents_replays_raw_model_parts_with_thought_signature() -> None:
+def test_to_gemini_contents_replays_raw_content_with_thought_signature_unchanged() -> None:
+    """The raw Gemini Content (with thought_signature) must be replayed as-is."""
     client = object.__new__(GeminiLLMClient)
-    raw_parts = [
-        "Checking policies.",
-        {
-            "function_call": {
-                "name": "retrieve_policy_context",
-                "args": {"query": "remote work"},
-            },
-            "thought_signature": "encrypted-signature-value",
-        },
-    ]
+    raw_content = SimpleNamespace(
+        role="model",
+        parts=[
+            SimpleNamespace(text="Checking policies.", function_call=None),
+            SimpleNamespace(
+                text=None,
+                function_call=SimpleNamespace(
+                    name="retrieve_policy_context",
+                    args={"query": "remote work"},
+                ),
+                thought_signature=b"encrypted-signature-value",
+            ),
+        ],
+    )
     messages = [
         ChatMessage(role=MessageRole.USER, content="What is the remote work policy?"),
         ChatMessage(
@@ -101,7 +109,7 @@ def test_to_gemini_contents_replays_raw_model_parts_with_thought_signature() -> 
                     arguments={"query": "remote work"},
                 )
             ],
-            gemini_model_parts=raw_parts,
+            gemini_raw_content=raw_content,
         ),
         ChatMessage(
             role=MessageRole.TOOL,
@@ -113,6 +121,31 @@ def test_to_gemini_contents_replays_raw_model_parts_with_thought_signature() -> 
 
     _, contents = client._to_gemini_contents(messages)
 
-    assert contents[1]["role"] == "model"
-    assert contents[1]["parts"] == raw_parts
-    assert contents[1]["parts"][1]["thought_signature"] == "encrypted-signature-value"
+    assert len(contents) == 3
+    assert contents[1] is raw_content
+    assert contents[1].parts[1].thought_signature == b"encrypted-signature-value"
+    assert contents[2]["role"] == "user"
+    assert contents[2]["parts"][0]["function_response"]["name"] == "retrieve_policy_context"
+
+
+def test_from_gemini_response_keeps_raw_content_only_for_tool_calls() -> None:
+    client = object.__new__(GeminiLLMClient)
+    content = SimpleNamespace(
+        parts=[
+            SimpleNamespace(
+                text=None,
+                function_call=SimpleNamespace(name="retrieve_policy_context", args={"query": "pto"}),
+                thought_signature=b"sig",
+            )
+        ]
+    )
+    response = SimpleNamespace(candidates=[SimpleNamespace(content=content)], text=None)
+
+    result = client._from_gemini_response(response)
+
+    assert result.gemini_raw_content is content
+
+
+def test_chat_message_rejects_unknown_fields() -> None:
+    with pytest.raises(ValidationError):
+        ChatMessage(role=MessageRole.ASSISTANT, content="x", gemini_model_parts=["stale"])
