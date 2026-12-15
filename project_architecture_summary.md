@@ -726,12 +726,12 @@ docker compose restart backend
 
 ### Backend (`POST /upload` in `app/main.py`)
 
-1. Validate filename and `.pdf` extension
-2. Enforce **10MB maximum file size** (HTTP 413 if exceeded)
-3. Sanitize path (`Path(filename).name` — no directory traversal)
-4. Write bytes to `data/policies/{filename}`
-5. Call `build_policy_index()` — rebuilds FAISS + BM25 + `chunks.json`
-6. Call `_reload_index_state(app)` — in-memory hot reload
+1. Sanitize the name (`sanitize_pdf_filename`: basename only, letters/digits/`.`/`-`/`_`/spaces, no leading dots, `.pdf` required, stem capped at 100 characters)
+2. Read at most 10MB + 1 byte (HTTP 413 if exceeded); empty files are rejected
+3. Validate the content (`validate_pdf_contents`): PDF header, parsable by pypdf, not encrypted, at least one page with extractable text (HTTP 400 otherwise)
+4. Refuse a different document whose name matches a stored policy, case-insensitively (HTTP 409); identical bytes are accepted as a re-upload
+5. Write to a hidden `.upload-*.part` file and move it to `data/policies/{name}`
+6. Call `build_policy_index()` and `_reload_index_state(app)`; on failure, remove the newly added file and reload the previous index from disk (if that fails too, `index_ready` is false)
 7. Return `UploadResponse` with `filename`, `chunk_count`, `vector_count`, `index_built_at`
 
 ### Frontend (sidebar)
@@ -741,7 +741,7 @@ docker compose restart backend
 - Streamlit `maxUploadSize = 10` enforced via `frontend/.streamlit/config.toml`
 - `st.spinner("Processing and Indexing...")` during upload
 - `httpx` POST with 300s timeout (embedding API can be slow)
-- Session key `last_upload_key = f"{name}:{size}"` prevents duplicate re-index on Streamlit reruns
+- Session key `last_upload_key` (the uploader's per-selection `file_id`) sends each selection once, including failed ones; the error stays visible, and removing and re-adding the file retries
 - Success toast shows chunk/vector counts; `st.rerun()` refreshes metadata metrics
 
 ---
@@ -776,7 +776,8 @@ POLICIES_DIR=data/policies
 | Tracer | `test_tracer.py` | JSONL write/read |
 | Index build | `test_build_index.py` | Chunking, FAISS, BM25 persistence |
 | Hybrid RRF | `test_hybrid.py`, `test_hybrid_retrieval.py` | RRF math; fused ranking that fails if the dense or BM25 leg is removed |
-| Frontend gate | `test_frontend_auth.py` | Fail-closed demo password, local opt-out, Streamlit AppTest |
+| Frontend gate | `test_frontend_auth.py` | Fail-closed demo password, loopback-only opt-out, published password refused, session recheck, Streamlit AppTest |
+| Upload | `test_upload.py`, `test_frontend_upload.py` | PDF content checks, name sanitizing, collisions, cleanup after failed rebuilds; frontend sends a failed upload once |
 | LLM adapters | `test_llm_factory.py` | Gemini message formatting, response parsing |
 | Orchestrator | `test_orchestrator.py` | Tool loop, trace capture |
 | API | `test_api.py` | /health, /metadata, /agent, /upload |

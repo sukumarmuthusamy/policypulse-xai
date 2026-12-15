@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 import statistics
+import unicodedata
+import uuid
 from contextlib import asynccontextmanager
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from pydantic import BaseModel
+from pypdf import PdfReader
 
 from app.agents.orchestrator import run_agent
 from app.agents.schemas import AgentRequest, AgentResponse
@@ -21,6 +27,72 @@ from scripts.build_index import build_policy_index
 
 logger = logging.getLogger(__name__)
 MAX_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024
+MAX_FILENAME_STEM_LENGTH = 100
+# The PDF header must appear within the first 1024 bytes (ISO 32000-1, 7.5.2).
+_PDF_HEADER = b"%PDF-"
+_PDF_HEADER_WINDOW = 1024
+_UNSAFE_FILENAME_CHARS = re.compile(r"[^\w.\- ]+")
+
+
+class UploadRejected(ValueError):
+    """An uploaded file that cannot be accepted, with a message safe to show the user."""
+
+    def __init__(self, message: str, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def sanitize_pdf_filename(raw_name: str) -> str:
+    """Reduce a client-supplied name to a plain, visible ``<stem>.pdf`` file name.
+
+    Drops any directory part (``/`` or ``\\``), replaces characters other than
+    letters, digits, ``.``, ``-``, ``_`` and spaces, strips leading dots so the file
+    is never hidden, and caps the length.
+    """
+    name = unicodedata.normalize("NFC", raw_name).replace("\\", "/").rsplit("/", 1)[-1].strip()
+    stem, dot, extension = name.rpartition(".")
+    if not dot or extension.lower() != "pdf":
+        raise UploadRejected("Only PDF files are supported.")
+    stem = _UNSAFE_FILENAME_CHARS.sub("_", stem)
+    stem = re.sub(r"_{2,}", "_", stem).strip(" ._")[:MAX_FILENAME_STEM_LENGTH].strip(" ._")
+    if not stem:
+        raise UploadRejected("The file name must contain letters or numbers before .pdf.")
+    return f"{stem}.pdf"
+
+
+def validate_pdf_contents(contents: bytes) -> int:
+    """Check that the bytes are a readable, unencrypted PDF with extractable text.
+
+    Returns the page count. Raises ``UploadRejected`` with a user-facing reason.
+    """
+    if _PDF_HEADER not in contents[:_PDF_HEADER_WINDOW]:
+        raise UploadRejected("The file is not a PDF (no PDF header found).")
+    try:
+        reader = PdfReader(BytesIO(contents))
+        if reader.is_encrypted:
+            raise UploadRejected("Password-protected PDFs are not supported.")
+        page_count = len(reader.pages)
+        if page_count == 0:
+            raise UploadRejected("The PDF has no pages.")
+        has_text = any((page.extract_text() or "").strip() for page in reader.pages)
+    except UploadRejected:
+        raise
+    except Exception as error:
+        raise UploadRejected("The PDF could not be read; it may be damaged.") from error
+    if not has_text:
+        raise UploadRejected(
+            "The PDF has no extractable text (scanned documents need OCR before upload)."
+        )
+    return page_count
+
+
+def _find_existing_policy(policies_dir: Path, file_name: str) -> Path | None:
+    """Find a stored policy with the same name, ignoring case (as on macOS and Windows)."""
+    wanted = file_name.lower()
+    for candidate in policies_dir.glob("*.pdf"):
+        if candidate.name.lower() == wanted:
+            return candidate
+    return None
 
 
 class HealthResponse(BaseModel):
@@ -199,52 +271,86 @@ def agent(request: AgentRequest) -> AgentResponse:
 
 @app.post("/upload", response_model=UploadResponse)
 async def upload_policy(file: UploadFile = File(...)) -> UploadResponse:
-    """Save an uploaded PDF, rebuild the FAISS index, and hot-reload it in memory."""
+    """Validate an uploaded PDF, store it, rebuild the index, and hot-reload it.
+
+    - The file must be a readable, unencrypted PDF with extractable text; the name is
+      reduced to a safe ``<stem>.pdf``.
+    - A different document with the same name is refused (409) instead of silently
+      replacing the stored policy. Re-uploading identical bytes is accepted.
+    - Rejected files never reach the policies directory. If the rebuild fails, a newly
+      added file is removed again and the previous index is reloaded when possible.
+    """
     if not file.filename:
         raise HTTPException(status_code=400, detail="Uploaded file must have a filename.")
 
-    safe_name = Path(file.filename).name
-    if not safe_name.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
-
     settings = get_settings()
-    settings.policies_dir.mkdir(parents=True, exist_ok=True)
-    destination = settings.policies_dir / safe_name
-
     try:
-        contents = await file.read()
+        safe_name = sanitize_pdf_filename(file.filename)
+        # Read at most one byte past the limit so oversized uploads are not held in memory.
+        contents = await file.read(MAX_UPLOAD_SIZE_BYTES + 1)
         if not contents:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+            raise UploadRejected("Uploaded file is empty.")
         if len(contents) > MAX_UPLOAD_SIZE_BYTES:
             max_mb = MAX_UPLOAD_SIZE_BYTES // (1024 * 1024)
-            raise HTTPException(
-                status_code=413,
-                detail=f"File exceeds maximum allowed size of {max_mb}MB.",
-            )
-        destination.write_bytes(contents)
+            raise UploadRejected(f"File exceeds maximum allowed size of {max_mb}MB.", 413)
+        validate_pdf_contents(contents)
 
+        settings.policies_dir.mkdir(parents=True, exist_ok=True)
+        existing = _find_existing_policy(settings.policies_dir, safe_name)
+        if existing is not None and existing.read_bytes() != contents:
+            raise UploadRejected(
+                f"A different policy named '{existing.name}' already exists. "
+                "Rename the file to add it as a new policy.",
+                409,
+            )
+    except UploadRejected as rejection:
+        raise HTTPException(status_code=rejection.status_code, detail=str(rejection)) from None
+
+    added_path: Path | None = None
+    if existing is not None:
+        safe_name = existing.name  # identical re-upload: keep the stored name
+    else:
+        destination = settings.policies_dir / safe_name
+        # Write to a temporary name that the index build ignores, then move it into place.
+        partial = settings.policies_dir / f".upload-{uuid.uuid4().hex}.part"
+        try:
+            partial.write_bytes(contents)
+            os.replace(partial, destination)
+        finally:
+            partial.unlink(missing_ok=True)
+        added_path = destination
+
+    try:
         build_summary = build_policy_index()
         index_state = _reload_index_state(app)
-    except FileNotFoundError as error:
-        app.state.index_ready = False
-        app.state.index_error = str(error)
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    except HTTPException:
-        raise
     except Exception as error:
-        app.state.index_ready = False
-        app.state.index_error = str(error)
         logger.exception("Policy upload and index rebuild failed: %s", error)
-        raise HTTPException(status_code=500, detail=f"Index rebuild failed: {error}") from error
+        if added_path is not None:
+            added_path.unlink(missing_ok=True)
+        _restore_previous_index(app, error)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Index rebuild failed, so '{safe_name}' was not added: {error}",
+        ) from error
 
     chunk_count = int(build_summary.get("chunk_count", index_state["chunk_count"]))
     vector_count = int(index_state["vector_count"])
     built_at = index_state.get("index_built_at")
+    action = "Saved" if added_path is not None else "Already stored"
 
     return UploadResponse(
         filename=safe_name,
         chunk_count=chunk_count,
         vector_count=vector_count,
         index_built_at=str(built_at) if built_at else None,
-        message=f"Saved '{safe_name}' and rebuilt the policy index.",
+        message=f"{action} '{safe_name}' and rebuilt the policy index.",
     )
+
+
+def _restore_previous_index(app: FastAPI, build_error: Exception) -> None:
+    """After a failed rebuild, keep serving the index still on disk if it loads."""
+    try:
+        _reload_index_state(app)
+    except Exception as reload_error:
+        app.state.index_ready = False
+        app.state.index_error = f"Index rebuild failed ({build_error}); reload failed ({reload_error})"

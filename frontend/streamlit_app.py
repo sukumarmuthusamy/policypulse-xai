@@ -171,6 +171,8 @@ def init_session_state() -> None:
         st.session_state.messages = []
     if "last_upload_key" not in st.session_state:
         st.session_state.last_upload_key = None
+    if "last_upload_error" not in st.session_state:
+        st.session_state.last_upload_error = None
     if "auth_fingerprint" not in st.session_state:
         st.session_state.auth_fingerprint = None
 
@@ -263,6 +265,14 @@ def query_agent(backend_url: str, query: str) -> tuple[dict[str, Any] | None, st
         return None, f"Unexpected agent error: {error}"
 
 
+def upload_attempt_key(uploaded_file: Any) -> str:
+    """Identify one selection of a file; adding the file again gives a new key."""
+    file_id = getattr(uploaded_file, "file_id", None)
+    if file_id:
+        return str(file_id)
+    return f"{uploaded_file.name}:{uploaded_file.size}"
+
+
 def render_policy_uploader(backend_url: str) -> None:
     st.sidebar.subheader("Upload Policy")
     st.sidebar.caption("Add a PDF to rebuild the local FAISS index instantly (max 10MB).")
@@ -275,21 +285,29 @@ def render_policy_uploader(backend_url: str) -> None:
     )
 
     if uploaded_file is None:
+        st.session_state.last_upload_error = None
         return
 
-    upload_key = f"{uploaded_file.name}:{uploaded_file.size}"
+    upload_key = upload_attempt_key(uploaded_file)
     if st.session_state.last_upload_key == upload_key:
+        # Already sent this selection; a failed upload is not resent on every rerun.
+        if st.session_state.last_upload_error:
+            st.sidebar.error(st.session_state.last_upload_error)
         return
 
+    st.session_state.last_upload_key = upload_key
+    st.session_state.last_upload_error = None
     with st.sidebar.spinner("Processing and Indexing..."):
         payload, error = upload_policy_pdf(backend_url, uploaded_file)
 
     if error:
-        st.sidebar.error(error)
+        st.session_state.last_upload_error = (
+            f"{error} To try again, remove the file and add it again."
+        )
+        st.sidebar.error(st.session_state.last_upload_error)
         return
 
     assert payload is not None
-    st.session_state.last_upload_key = upload_key
     st.sidebar.success(
         f"Indexed `{payload.get('filename')}` — "
         f"{payload.get('chunk_count', 0)} chunks, "

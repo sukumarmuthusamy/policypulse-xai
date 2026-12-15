@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from app.agents.schemas import AgentRequest, AgentResponse
 from app.main import app
 from app.observability.tracer import ExecutionTrace
+from tests.pdf_fixtures import make_pdf
 
 
 @pytest.fixture
@@ -159,7 +160,8 @@ def test_upload_rebuilds_index_and_reloads_state(
     mock_index_store._index = MagicMock(ntotal=20)
     monkeypatch.setattr("app.main.build_policy_index", lambda: {"chunk_count": 20})
 
-    pdf_bytes = b"%PDF-1.4 test content"
+    # A real (minimal) PDF: /upload now checks the content, not only the extension.
+    pdf_bytes = make_pdf("Remote work is allowed two days a week.")
     response = client.post(
         "/upload",
         files={"file": ("new_policy.pdf", pdf_bytes, "application/pdf")},

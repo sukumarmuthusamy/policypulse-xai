@@ -188,7 +188,7 @@ Persistent data (`data/policies/`, `storage/`) survives container restarts via v
 | `/health` | `GET` | Returns `{"status": "ok"}` |
 | `/metadata` | `GET` | Provider info, index status, chunk/vector counts, rolling latency |
 | `/agent` | `POST` | `{"query": "..."}` → answer with full execution trace |
-| `/upload` | `POST` | Multipart PDF upload (max 10MB) → rebuild index → hot-reload; oversized files return HTTP 413 |
+| `/upload` | `POST` | Multipart PDF upload (max 10MB) → rebuild index → hot-reload. The file must be a readable, unencrypted PDF with extractable text (400 otherwise); oversized files return 413; the name is reduced to letters, digits, `.`, `-`, `_` and spaces; a different file with an existing name returns 409 instead of replacing it. If the rebuild fails, the new file is removed and the previous index stays loaded |
 
 **Example agent request:**
 
