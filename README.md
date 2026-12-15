@@ -273,6 +273,8 @@ pytest tests/ -v
 
 The same suite runs in GitHub Actions on every push and pull request (`.github/workflows/ci.yml`). Tests use fakes and mocks, so no API keys or network access are needed.
 
+A second CI job builds both Docker images with Compose and smoke-tests them: health checks, the backend's responses without an index, that ports 8000 and 8501 are not reachable from the runner's network address, that the frontend reaches the backend over the Compose network, and that the password gate behaves correctly inside the frontend image (`.github/container-smoke/frontend_gate_check.py`). It uses a throwaway password and no provider keys, and it publishes no images.
+
 ### Dependencies
 
 `requirements.in` lists direct dependencies; `requirements.txt` is the pinned lock used by `backend.Dockerfile` and CI. `requirements-dev.txt` adds pytest on top of the same pins. `requirements-frontend.txt` is the frontend image's lock: only Streamlit, httpx and google-auth with their dependencies, constrained to the same versions as `requirements.txt`. After editing an `.in` file, regenerate the locks:

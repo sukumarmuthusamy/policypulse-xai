@@ -75,7 +75,7 @@ policypulse/
 ├── docker-compose.yml
 ├── requirements.in / requirements.txt          # direct deps / pinned lock
 ├── requirements-dev.in / requirements-dev.txt  # + pytest (CI)
-├── requirements-frontend.in / .txt               # frontend image lock (subset, same pins)
+├── requirements-frontend.in / .txt             # frontend image lock (subset, same pins)
 ├── pytest.ini
 ├── .env.example
 └── .dockerignore
