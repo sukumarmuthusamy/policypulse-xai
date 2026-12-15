@@ -778,7 +778,7 @@ POLICIES_DIR=data/policies
 | Hybrid RRF | `test_hybrid.py`, `test_hybrid_retrieval.py` | RRF math; fused ranking that fails if the dense or BM25 leg is removed |
 | Frontend gate | `test_frontend_auth.py` | Fail-closed demo password, loopback-only opt-out, published password refused, session recheck, Streamlit AppTest |
 | Upload | `test_upload.py`, `test_frontend_upload.py` | PDF content checks, name sanitizing, collisions, cleanup after failed rebuilds; frontend sends a failed upload once |
-| LLM adapters | `test_llm_factory.py` | Gemini message formatting, response parsing |
+| LLM adapters | `test_llm_factory.py` | Gemini message formatting, response parsing, refusal to replay a tool-call turn without its original content |
 | Orchestrator | `test_orchestrator.py` | Tool loop, trace capture |
 | API | `test_api.py` | /health, /metadata, /agent, /upload |
 
